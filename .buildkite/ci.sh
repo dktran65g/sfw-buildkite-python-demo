@@ -13,10 +13,35 @@ echo "PIP_INDEX_URL=${PIP_INDEX_URL}"
 echo "--- :python: pip install (hash-checked)"
 python -m venv .venv
 if ! .venv/bin/pip install --require-hashes -r requirements.txt --log pip.log; then
-  if grep -qE "403|[Bb]locked" pip.log; then
+  # Real HTTP 403s only: "403" also appears inside package hash paths in pip.log.
+  if grep -qE "HTTP error 403|403 Client Error|403 Forbidden" pip.log; then
     echo "^^^ +++"
     echo ":no_entry: Socket Firewall blocked a Python package:"
-    grep -E "403|[Bb]locked" pip.log | head -5
+    grep -E "HTTP error 403|403 Client Error|403 Forbidden" pip.log | head -5
+  fi
+  # With metadata filtering on, blocked versions are removed from the index page, so pip
+  # reports "No matching distribution" instead of a 403. Ask the firewall why.
+  missing=$(grep -oE "No matching distribution found for [A-Za-z0-9_.-]+" pip.log | awk '{print $NF}' | sort -u)
+  if [ -n "$missing" ]; then
+    echo "^^^ +++"
+    echo ":no_entry: Socket Firewall removed blocked versions from the index:"
+    for pkg in $missing; do
+      .venv/bin/python - "$PIP_INDEX_URL" "$pkg" <<'PY'
+import re, ssl, sys, urllib.request
+index, pkg = sys.argv[1].rstrip("/"), sys.argv[2]
+name = re.sub(r"[-_.]+", "-", pkg).lower()
+# Chain and hostname are still verified (SSL_CERT_FILE has the demo CA). Python 3.13 also
+# enforces strict X.509 fields, and the demo ALB certificate has no Authority Key Identifier.
+ctx = ssl.create_default_context()
+ctx.verify_flags &= ~ssl.VERIFY_X509_STRICT
+with urllib.request.urlopen(f"{index}/{name}/", timeout=30, context=ctx) as resp:
+    h = {k.lower(): v for k, v in resp.headers.items()}
+print(f"  {pkg}: decision={h.get('x-socket-decision', 'none')}, "
+      f"removed {h.get('x-socket-filtered-count', '0')} version(s), "
+      f"reason: {h.get('x-socket-block-reason', 'none')}")
+print(f"    versions: {h.get('x-socket-filtered-versions', '')}")
+PY
+    done
   fi
   exit 1
 fi
